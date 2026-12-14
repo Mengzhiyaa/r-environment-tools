@@ -150,6 +150,13 @@ impl Conda {
         }
     }
 
+    fn prune_package_cache(&self) {
+        self.package_info_cache
+            .write()
+            .expect("conda package info cache lock poisoned")
+            .retain(|prefix, _| prefix.join("conda-meta").is_dir());
+    }
+
     fn get_package_info(&self, prefix: &Path) -> Option<RCondaPackageInfo> {
         let cache_key = norm_case(prefix);
         let fingerprint_before = CondaEnvironmentFingerprint::from_prefix(prefix);
@@ -543,10 +550,7 @@ impl Locator for Conda {
 
     fn find(&self, reporter: &dyn Reporter) {
         self.clear();
-        self.package_info_cache
-            .write()
-            .expect("conda package info cache lock poisoned")
-            .retain(|prefix, _| prefix.join("conda-meta").is_dir());
+        self.prune_package_cache();
 
         let executable = self.conda_executable.read().unwrap().clone();
 
@@ -737,6 +741,35 @@ mod tests {
         );
         assert_eq!(reported[0].name.as_deref(), Some("seurat4"));
         assert_eq!(reported[0].version.as_deref(), Some("4.3.3"));
+    }
+
+    #[test]
+    fn pruning_retains_only_live_conda_prefixes() {
+        let (_first, live, _) = create_conda_r_prefix();
+        let (_second, gone, _) = create_conda_r_prefix();
+        let env = EnvironmentApi::new();
+        let shared = Conda::from(&env);
+        let refresh = Conda::from_shared_environment_cache(&env, &shared);
+        shared.get_package_info(&live).unwrap();
+        shared.get_package_info(&gone).unwrap();
+        assert_eq!(shared.package_info_cache.read().unwrap().len(), 2);
+        std::fs::remove_dir_all(gone).unwrap();
+        refresh.prune_package_cache();
+        let cache = shared.package_info_cache.read().unwrap();
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&super::norm_case(live)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conda_case_aliases_use_the_same_metadata_entry() {
+        let (_dir, prefix, _) = create_conda_r_prefix();
+        let alias = prefix.with_file_name(prefix.file_name().unwrap().to_ascii_uppercase());
+        let conda = Conda::from(&EnvironmentApi::new());
+        conda.get_package_info(&prefix).unwrap();
+        conda.get_package_info(&alias).unwrap();
+        assert_eq!(conda.package_info_cache.read().unwrap().len(), 1);
+        assert_eq!(super::norm_case(&alias), super::norm_case(&prefix));
     }
 
     #[test]

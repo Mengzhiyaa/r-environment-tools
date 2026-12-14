@@ -21,7 +21,7 @@ use ret_core::{
     },
     Configuration, Locator, RefreshStatePersistence, RefreshStateSyncScope,
 };
-use ret_fs::glob::expand_glob_patterns;
+use ret_fs::glob::{expand_glob_patterns_bounded, is_glob_pattern, DEFAULT_GLOB_EXPANSION_LIMITS};
 use ret_fs::path::norm_case;
 use ret_jsonrpc::{
     send_error, send_reply,
@@ -49,14 +49,14 @@ const MAX_ACTIVE_REQUESTS: usize = 32;
 const MAX_JOINED_REFRESH_REQUESTS: usize = 256;
 
 #[derive(Default)]
-struct RequestLimit {
+struct RequestLimit<const LIMIT: usize = MAX_ACTIVE_REQUESTS> {
     active: Arc<AtomicUsize>,
 }
 
-impl RequestLimit {
+impl<const LIMIT: usize> RequestLimit<LIMIT> {
     fn try_acquire(&self) -> Option<RequestPermit> {
         let mut active = self.active.load(Ordering::Acquire);
-        while active < MAX_ACTIVE_REQUESTS {
+        while active < LIMIT {
             match self.active.compare_exchange_weak(
                 active,
                 active + 1,
@@ -341,9 +341,10 @@ pub struct Context {
     os_environment: Arc<dyn Environment>,
     refresh_coordinator: RefreshCoordinator,
     request_limit: RequestLimit,
+    glob_limit: RequestLimit<2>,
 }
 
-pub fn start_jsonrpc_server() {
+pub fn start_jsonrpc_server() -> std::io::Result<()> {
     initialize_tracing(false);
 
     let environment = EnvironmentApi::new();
@@ -356,6 +357,7 @@ pub fn start_jsonrpc_server() {
         os_environment: Arc::new(environment),
         refresh_coordinator: RefreshCoordinator::default(),
         request_limit: RequestLimit::default(),
+        glob_limit: RequestLimit::default(),
     };
 
     let mut handlers = HandlersKeyedByMethodName::new(Arc::new(context));
@@ -366,8 +368,9 @@ pub fn start_jsonrpc_server() {
     handlers.add_request_handler("condaInfo", handle_conda_info);
     handlers.add_request_handler("clear", handle_clear_cache);
     handlers.add_request_handler("clearCache", handle_clear_cache);
-    start_server(&handlers);
-    ret_r_utils::process::shutdown_probes();
+    let transport = start_server(&handlers);
+    let cleanup = ret_r_utils::process::shutdown_probes();
+    transport.and(cleanup)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -386,27 +389,12 @@ pub fn handle_configure(context: Arc<Context>, id: RequestId, params: Value) {
     match serde_json::from_value::<ConfigureOptions>(params.clone()) {
         Ok(configure_options) => {
             spawn_request(context.clone(), id.clone(), move || {
-                let workspace_directories =
-                    expand_configured_directories(&configure_options.workspace_directories);
-                let environment_directories =
-                    expand_configured_directories(&configure_options.environment_directories);
-                let search_directories =
-                    expand_configured_directories(&configure_options.search_directories);
-                let executables = configure_options.executables.as_ref().map(|paths| {
-                    expand_glob_patterns(paths)
-                        .into_iter()
-                        .filter(|path| path.is_file())
-                        .collect::<Vec<_>>()
-                });
-
-                if let Err(message) = apply_configuration(
-                    &context,
-                    configure_options,
-                    workspace_directories,
-                    environment_directories,
-                    search_directories,
-                    executables,
-                ) {
+                let mut options = configure_options;
+                if let Err(message) = expand_configuration(&context.glob_limit, &mut options) {
+                    send_error(Some(id), -4, message);
+                    return;
+                }
+                if let Err(message) = apply_configuration(&context, options) {
                     send_error(Some(id), -4, message);
                     return;
                 }
@@ -421,14 +409,51 @@ pub fn handle_configure(context: Arc<Context>, id: RequestId, params: Value) {
     }
 }
 
-fn apply_configuration(
-    context: &Context,
-    options: ConfigureOptions,
-    workspace_directories: Option<Vec<PathBuf>>,
-    environment_directories: Option<Vec<PathBuf>>,
-    search_directories: Option<Vec<PathBuf>>,
-    executables: Option<Vec<PathBuf>>,
+// Paths supplied by the editor can contain literal brackets. Give an existing
+// path precedence over glob syntax and never reinterpret an expanded result.
+fn expand_paths(limit: &RequestLimit<2>, paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let (mut result, patterns): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .cloned()
+        .partition(|path| !is_glob_pattern(&path.to_string_lossy()) || path.exists());
+    if !patterns.is_empty() {
+        let _permit = limit
+            .try_acquire()
+            .ok_or("Too many simultaneous glob expansions")?;
+        result.extend(
+            expand_glob_patterns_bounded(&patterns, DEFAULT_GLOB_EXPANSION_LIMITS)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    let mut result = result.into_iter().map(norm_case).collect::<Vec<_>>();
+    result.sort();
+    result.dedup();
+    Ok(result)
+}
+
+fn expand_configuration(
+    limit: &RequestLimit<2>,
+    options: &mut ConfigureOptions,
 ) -> Result<(), String> {
+    for directories in [
+        &mut options.workspace_directories,
+        &mut options.environment_directories,
+        &mut options.search_directories,
+    ] {
+        if let Some(paths) = directories.take() {
+            let mut expanded = expand_paths(limit, &paths)?;
+            expanded.retain(|path| path.is_dir());
+            *directories = (!expanded.is_empty()).then_some(expanded);
+        }
+    }
+    if let Some(paths) = &mut options.executables {
+        *paths = expand_paths(limit, paths)?;
+        paths.retain(|path| path.is_file());
+    }
+    Ok(())
+}
+
+fn apply_configuration(context: &Context, options: ConfigureOptions) -> Result<(), String> {
     let _configure_guard = context
         .configure_in_progress
         .lock()
@@ -445,10 +470,10 @@ fn apply_configuration(
         )
     };
 
-    next_config.workspace_directories = workspace_directories;
-    next_config.environment_directories = environment_directories;
-    next_config.search_directories = search_directories;
-    next_config.executables = executables;
+    next_config.workspace_directories = options.workspace_directories;
+    next_config.environment_directories = options.environment_directories;
+    next_config.search_directories = options.search_directories;
+    next_config.executables = options.executables;
     next_config.conda_executable = options.conda_executable;
     next_config.rig_executable = options.rig_executable;
     if let Some(cache_directory) = options.cache_directory.clone() {
@@ -519,19 +544,7 @@ fn parse_refresh_options(params: Value) -> Result<RefreshOptions, serde_json::Er
         Value::Array(values) if values.is_empty() => json!({}),
         other => other,
     };
-    serde_json::from_value::<Option<RefreshOptions>>(params).map(|options| {
-        let mut options = options.unwrap_or_default();
-        if let Some(search_paths) = options.search_paths.take() {
-            let mut paths = expand_glob_patterns(&search_paths)
-                .into_iter()
-                .map(norm_case)
-                .collect::<Vec<_>>();
-            paths.sort();
-            paths.dedup();
-            options.search_paths = Some(paths);
-        }
-        options
-    })
+    serde_json::from_value::<Option<RefreshOptions>>(params).map(Option::unwrap_or_default)
 }
 
 struct RefreshExecution {
@@ -693,55 +706,66 @@ fn report_progress(
 
 pub fn handle_refresh(context: Arc<Context>, id: RequestId, params: Value) {
     match parse_refresh_options(params.clone()) {
-        Ok(refresh_options) => {
-            spawn_request(context.clone(), id.clone(), move || loop {
-                let configuration = context
-                    .configuration
-                    .read()
-                    .expect("configuration rwlock poisoned")
-                    .clone();
-                let key = RefreshKey {
-                    options: refresh_options.clone(),
-                    configuration_generation: configuration.generation,
-                };
-                match context
-                    .refresh_coordinator
-                    .register(id.clone(), key.clone())
-                {
-                    RefreshRegistration::Joined => return,
-                    RefreshRegistration::Busy => {
-                        send_error(
-                            Some(id),
-                            -32000,
-                            "Too many joined refresh requests; retry later".to_string(),
-                        );
-                        return;
-                    }
-                    RefreshRegistration::Wait => context.refresh_coordinator.wait_until_idle(),
-                    RefreshRegistration::Start => {
-                        let mut guard = RefreshGuard::new(&context.refresh_coordinator, key);
-                        let execution = panic::catch_unwind(AssertUnwindSafe(|| {
-                            execute_refresh(&context, &refresh_options, &configuration)
-                        }));
-                        guard.begin_completion();
-                        match execution {
-                            Ok(execution) => {
-                                guard.finish_replies(Ok(&execution.result));
-                                let summary =
-                                    execution.summary.lock().expect("summary mutex poisoned");
-                                emit_refresh_telemetry(
-                                    execution.reporter.as_ref(),
-                                    &summary,
-                                    &execution.config,
-                                    execution.search_scope.as_ref(),
-                                );
-                            }
-                            Err(payload) => {
-                                error!("Refresh failed: {}", panic_message(payload.as_ref()));
-                                guard.finish_replies(Err("Refresh failed unexpectedly"));
-                            }
+        Ok(mut refresh_options) => {
+            spawn_request(context.clone(), id.clone(), move || {
+                if let Some(paths) = &mut refresh_options.search_paths {
+                    match expand_paths(&context.glob_limit, paths) {
+                        Ok(expanded) => *paths = expanded,
+                        Err(message) => {
+                            send_error(Some(id), -4, message);
+                            return;
                         }
-                        return;
+                    }
+                }
+                loop {
+                    let configuration = context
+                        .configuration
+                        .read()
+                        .expect("configuration rwlock poisoned")
+                        .clone();
+                    let key = RefreshKey {
+                        options: refresh_options.clone(),
+                        configuration_generation: configuration.generation,
+                    };
+                    match context
+                        .refresh_coordinator
+                        .register(id.clone(), key.clone())
+                    {
+                        RefreshRegistration::Joined => return,
+                        RefreshRegistration::Busy => {
+                            send_error(
+                                Some(id),
+                                -32000,
+                                "Too many joined refresh requests; retry later".to_string(),
+                            );
+                            return;
+                        }
+                        RefreshRegistration::Wait => context.refresh_coordinator.wait_until_idle(),
+                        RefreshRegistration::Start => {
+                            let mut guard = RefreshGuard::new(&context.refresh_coordinator, key);
+                            let execution = panic::catch_unwind(AssertUnwindSafe(|| {
+                                execute_refresh(&context, &refresh_options, &configuration)
+                            }));
+                            guard.begin_completion();
+                            match execution {
+                                Ok(execution) => {
+                                    guard.finish_replies(Ok(&execution.result));
+                                    let summary =
+                                        execution.summary.lock().expect("summary mutex poisoned");
+                                    emit_refresh_telemetry(
+                                        execution.reporter.as_ref(),
+                                        &summary,
+                                        &execution.config,
+                                        execution.search_scope.as_ref(),
+                                    );
+                                }
+                                Err(payload) => {
+                                    error!("Refresh failed: {}", panic_message(payload.as_ref()));
+                                    guard.finish_replies(Err("Refresh failed unexpectedly"));
+                                }
+                            }
+                            return;
+                        }
                     }
                 }
             });
@@ -891,18 +915,17 @@ fn build_refresh_config(
     mut config: Configuration,
 ) -> (Configuration, Option<SearchScope>) {
     if let Some(search_paths) = &refresh_options.search_paths {
-        let expanded = expand_glob_patterns(search_paths);
         config.workspace_directories = None;
         config.environment_directories = None;
         config.search_directories = Some(
-            expanded
+            search_paths
                 .iter()
                 .filter(|path| path.is_dir())
                 .cloned()
                 .collect(),
         );
         config.executables = Some(
-            expanded
+            search_paths
                 .iter()
                 .filter(|path| path.is_file())
                 .cloned()
@@ -916,24 +939,6 @@ fn build_refresh_config(
         refresh_options.search_kind.map(SearchScope::Global)
     };
     (config, search_scope)
-}
-
-fn expand_configured_directories(paths: &Option<Vec<PathBuf>>) -> Option<Vec<PathBuf>> {
-    let mut directories = paths
-        .as_ref()
-        .map(|paths| expand_glob_patterns(paths))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|path| path.is_dir())
-        .collect::<Vec<_>>();
-    directories.sort();
-    directories.dedup();
-
-    if directories.is_empty() {
-        None
-    } else {
-        Some(directories)
-    }
 }
 
 fn build_find_response(installations: Vec<RInstallation>) -> Option<Value> {
@@ -1358,8 +1363,26 @@ mod tests {
     }
 
     #[test]
+    fn refresh_parsing_does_not_walk_the_filesystem_and_literal_paths_bypass_glob_limits() {
+        let paths = vec![PathBuf::from("test-no-such-*/bin/R")];
+        let options = super::parse_refresh_options(json!({"searchPaths": paths})).unwrap();
+        assert_eq!(options.search_paths.as_ref(), Some(&paths));
+        let limit = super::RequestLimit::<2>::default();
+        let _first = limit.try_acquire().unwrap();
+        let _second = limit.try_acquire().unwrap();
+        assert!(super::expand_paths(&limit, &paths).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("project-[b]");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(
+            super::expand_paths(&limit, std::slice::from_ref(&folder)).unwrap(),
+            vec![super::norm_case(folder)]
+        );
+    }
+
+    #[test]
     fn request_limit_rejects_excess_work_and_releases_permits_on_unwind() {
-        let limit = super::RequestLimit::default();
+        let limit = super::RequestLimit::<{ super::MAX_ACTIVE_REQUESTS }>::default();
         let mut permits = (0..super::MAX_ACTIVE_REQUESTS)
             .map(|_| limit.try_acquire().unwrap())
             .collect::<Vec<_>>();

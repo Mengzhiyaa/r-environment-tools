@@ -211,6 +211,72 @@ impl Drop for RetJsonRpcClient {
 }
 
 #[test]
+fn pixi_discovery_returns_one_launcher_per_environment_sharing_r() {
+    let shared = FakeRInstallation::new("4.4.1");
+    let project = fs::canonicalize(shared.root()).unwrap();
+    let envs = project.join(".pixi/envs");
+    let manifest = project.join("pixi.toml");
+    fs::write(&manifest, "").unwrap();
+    for name in ["default", "analysis"] {
+        let prefix = envs.join(name);
+        fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+        fs::write(prefix.join("conda-meta/pixi"), "").unwrap();
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::create_dir_all(prefix.join("lib")).unwrap();
+        std::os::unix::fs::symlink(&shared.executable, prefix.join("bin/R")).unwrap();
+        std::os::unix::fs::symlink(&shared.home, prefix.join("lib/R")).unwrap();
+    }
+    let mut client = RetJsonRpcClient::spawn();
+    let found = client.send_request("find", json!({"searchPath": envs}));
+    client.send_request("refresh", json!({"searchPaths": [envs]}));
+    let refreshed = client.take_installations();
+    for results in [found.as_array().unwrap(), &refreshed] {
+        assert_eq!(results.len(), 2);
+        for name in ["default", "analysis"] {
+            let prefix = envs.join(name);
+            let installation = results
+                .iter()
+                .find(|item| item["locatorMetadata"]["environmentName"] == name)
+                .unwrap();
+            assert_eq!(installation["executable"], json!(prefix.join("bin/R")));
+            assert_eq!(
+                installation["locatorMetadata"]["environmentPath"],
+                json!(prefix)
+            );
+            assert_eq!(
+                installation["locatorMetadata"]["manifestPath"],
+                json!(manifest)
+            );
+        }
+    }
+}
+
+#[test]
+fn refresh_expands_glob_once_and_preserves_literal_brackets() {
+    let root = tempfile::tempdir().unwrap();
+    let mut expected = Vec::new();
+    for name in ["project-a", "project-[b]"] {
+        let home = root.path().join(name);
+        fs::create_dir_all(home.join("bin")).unwrap();
+        let executable = home.join("bin/R");
+        write_fake_r_runtime(&executable, &home, "4.4.1");
+        expected.push(executable);
+    }
+    let mut client = RetJsonRpcClient::spawn();
+    for pattern in [root.path().to_owned(), root.path().join("*")] {
+        client.send_request("refresh", json!({"searchPaths":[pattern]}));
+        let mut found = client
+            .take_installations()
+            .into_iter()
+            .map(|i| PathBuf::from(i["executable"].as_str().unwrap()))
+            .collect::<Vec<_>>();
+        expected.sort();
+        found.sort();
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
 fn refresh_search_paths_override_configured_directories() {
     let configured = FakeRInstallation::new("4.2.1");
     let requested = FakeRInstallation::new("4.3.0");

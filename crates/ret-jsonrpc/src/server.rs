@@ -1,16 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{send_error, RequestId};
-use serde_json::Value;
+use crate::{framing::read_frame, send_error, RequestId};
+use serde_json::{self, Value};
 use std::{
     collections::HashMap,
-    io::{self, BufRead},
-    sync::Arc,
+    io::{self, BufRead, BufReader},
+    sync::{mpsc, Arc},
+    thread,
+    time::Duration,
 };
-
-const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 type RequestHandler<C> = Arc<dyn Fn(Arc<C>, RequestId, Value)>;
 type NotificationHandler<C> = Arc<dyn Fn(Arc<C>, Value)>;
@@ -97,92 +96,125 @@ impl<C> HandlersKeyedByMethodName<C> {
     }
 }
 
-/// Serve complete frames until the client closes stdin or framing is invalid.
-pub fn start_server<C>(handlers: &HandlersKeyedByMethodName<C>) {
-    if let Err(error) = serve(&mut io::stdin().lock(), handlers) {
-        eprintln!("JSON-RPC input closed: {error}");
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Runs the standalone process transport until EOF or a fatal I/O error.
+/// Pending output is discarded at shutdown; callers must finish subprocess cleanup
+/// and exit the process rather than join workers blocked in external I/O.
+pub fn start_server<C>(handlers: &HandlersKeyedByMethodName<C>) -> io::Result<()> {
+    crate::initialize_output()?;
+    let result = (|| {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("ret-jsonrpc-input".to_string())
+            .spawn(move || read_input(BufReader::new(io::stdin()), sender))?;
+        dispatch_input(handlers, &receiver, crate::output_error)
+    })();
+    close_transport(result, crate::shutdown_output, crate::output_error)
+}
+
+fn close_transport(
+    result: io::Result<()>,
+    shutdown_output: impl FnOnce(),
+    output_error: impl FnOnce() -> Option<io::Error>,
+) -> io::Result<()> {
+    shutdown_output();
+    result.and(output_error().map_or(Ok(()), Err))
+}
+
+fn read_input(mut reader: impl BufRead, sender: mpsc::SyncSender<io::Result<Option<Vec<u8>>>>) {
+    loop {
+        let frame = read_frame(&mut reader);
+        let terminal = !matches!(&frame, Ok(Some(_)));
+        if sender.send(frame).is_err() || terminal {
+            return;
+        }
     }
 }
 
-fn serve<R: BufRead, C>(reader: &mut R, handlers: &HandlersKeyedByMethodName<C>) -> io::Result<()> {
-    while let Some(body) = read_message(reader)? {
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(message) => {
-                if let Some(error) = handlers.handle_request(message) {
-                    send_error(error.id, error.code, error.message);
+fn dispatch_input<C>(
+    handlers: &HandlersKeyedByMethodName<C>,
+    receiver: &mpsc::Receiver<io::Result<Option<Vec<u8>>>>,
+    output_error: impl Fn() -> Option<io::Error>,
+) -> io::Result<()> {
+    loop {
+        if let Some(error) = output_error() {
+            return Err(error);
+        }
+        match receiver.recv_timeout(INPUT_POLL_INTERVAL) {
+            Ok(Ok(Some(payload))) => {
+                if handle_payload(handlers, &payload).is_err() {
+                    send_error(None, -32700, "Invalid JSONRPC JSON payload".to_string());
                 }
             }
-            Err(_) => send_error(None, -32700, "Parse error".to_string()),
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "JSONRPC input reader stopped without a terminal result",
+                ));
+            }
         }
+    }
+}
+
+fn handle_payload<C>(
+    handlers: &HandlersKeyedByMethodName<C>,
+    payload: impl AsRef<[u8]>,
+) -> Result<(), serde_json::Error> {
+    let request = serde_json::from_slice(payload.as_ref())?;
+    if let Some(error) = handlers.handle_request(request) {
+        send_error(error.id, error.code, error.message);
     }
     Ok(())
-}
-
-fn invalid_frame(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut header_bytes = 0;
-    let mut content_length = None;
-    loop {
-        let mut line = Vec::new();
-        let read = io::Read::take(&mut *reader, (MAX_HEADER_BYTES - header_bytes + 1) as u64)
-            .read_until(b'\n', &mut line)?;
-        if read == 0 {
-            return if header_bytes == 0 {
-                Ok(None)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Incomplete header",
-                ))
-            };
-        }
-        header_bytes += read;
-        if header_bytes > MAX_HEADER_BYTES {
-            return Err(invalid_frame("Header exceeds size limit"));
-        }
-        let line = std::str::from_utf8(&line)
-            .map_err(|_| invalid_frame("Header is not UTF-8"))?
-            .trim();
-        if line.is_empty() {
-            break;
-        }
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| invalid_frame("Malformed header"))?;
-        if name.eq_ignore_ascii_case("Content-Length") {
-            if content_length.is_some() {
-                return Err(invalid_frame("Duplicate Content-Length"));
-            }
-            let length = value
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| invalid_frame("Invalid Content-Length"))?;
-            if length > MAX_MESSAGE_BYTES {
-                return Err(invalid_frame("Message exceeds size limit"));
-            }
-            content_length = Some(length);
-        }
-    }
-    let length = content_length.ok_or_else(|| invalid_frame("Missing Content-Length"))?;
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    Ok(Some(body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::{MAX_HEADER_BYTES, MAX_PAYLOAD_BYTES};
     use serde_json::json;
     use std::io::Cursor;
     use std::sync::Mutex;
 
     #[test]
+    fn output_failure_between_eof_and_close_is_not_reported_as_success() {
+        let closed = std::cell::Cell::new(false);
+        let result = close_transport(
+            Ok(()),
+            || closed.set(true),
+            || {
+                assert!(
+                    closed.get(),
+                    "output must be closed before its final error is read"
+                );
+                Some(io::Error::from(io::ErrorKind::BrokenPipe))
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn transport_error_remains_primary_and_still_closes_output() {
+        let closed = std::cell::Cell::new(false);
+        let result = close_transport(
+            Err(io::Error::from(io::ErrorKind::InvalidData)),
+            || closed.set(true),
+            || Some(io::Error::from(io::ErrorKind::BrokenPipe)),
+        );
+        assert!(closed.get());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(close_transport(Ok(()), || {}, || None).is_ok());
+    }
+
+    #[test]
     fn eof_finishes_without_dispatching() {
         let handlers = HandlersKeyedByMethodName::new(Arc::new(()));
-        serve(&mut Cursor::new(Vec::<u8>::new()), &handlers).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        read_input(Cursor::new(Vec::<u8>::new()), tx);
+        dispatch_input(&handlers, &rx, || None).unwrap();
     }
 
     #[test]
@@ -198,9 +230,9 @@ mod tests {
         wire.extend_from_slice(format!("Content-Length: {}\r\n\r\n", second.len()).as_bytes());
         wire.extend_from_slice(second);
         let mut reader = Cursor::new(wire);
-        assert_eq!(read_message(&mut reader).unwrap(), Some(first.to_vec()));
-        assert_eq!(read_message(&mut reader).unwrap(), Some(second.to_vec()));
-        assert_eq!(read_message(&mut reader).unwrap(), None);
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(first.to_vec()));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(second.to_vec()));
+        assert_eq!(read_frame(&mut reader).unwrap(), None);
     }
 
     #[test]
@@ -212,11 +244,11 @@ mod tests {
             "Content-Length: invalid\r\n\r\n",
             "Content-Type: application/json\r\n\r\n",
         ] {
-            assert!(read_message(&mut Cursor::new(wire)).is_err(), "{wire:?}");
+            assert!(read_frame(&mut Cursor::new(wire)).is_err(), "{wire:?}");
         }
-        let oversized = format!("Content-Length: {}\r\n\r\n", MAX_MESSAGE_BYTES + 1);
-        assert!(read_message(&mut Cursor::new(oversized)).is_err());
-        assert!(read_message(&mut Cursor::new(vec![b'x'; MAX_HEADER_BYTES + 1])).is_err());
+        let oversized = format!("Content-Length: {}\r\n\r\n", MAX_PAYLOAD_BYTES + 1);
+        assert!(read_frame(&mut Cursor::new(oversized)).is_err());
+        assert!(read_frame(&mut Cursor::new(vec![b'x'; MAX_HEADER_BYTES + 1])).is_err());
     }
 
     #[test]

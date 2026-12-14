@@ -6,6 +6,12 @@ RET communicates over stdio using JSON-RPC 2.0 messages.
 - Responses and notifications are sent on stdout.
 - A sample client is available in [sample.js](./sample.js).
 
+## Transport and shutdown
+
+Each UTF-8 JSON payload is preceded by a single `Content-Length` header measured in bytes and a blank line. Headers are limited to 16 KiB and a payload to 16 MiB. Malformed JSON inside a complete frame returns `-32700` and the server continues reading. Invalid framing, truncated input and write failures terminate the server with a nonzero exit code.
+
+Read stdout while requests are in flight. The ordered output queue accepts up to 1,024 frames and 32 MiB. A full queue fails the session. Wait for all required responses before closing stdin. EOF between frames cancels outstanding probes and discards pending output. Successful cleanup exits with code zero.
+
 ## Common Types
 
 ```typescript
@@ -194,6 +200,10 @@ structured fields remain available to clients that need custom presentation.
 This should be the first request sent to the server. Send it again only when configuration changes.
 
 All properties are optional.
+
+Path lists in `configure` and `refresh.searchPaths` expand once per request. An existing literal path takes precedence over wildcard syntax, including square brackets. Each list allows 1,024 distinct glob patterns and 10,000 candidate paths. Two glob expansions may run concurrently. Literal paths do not consume the glob budget.
+
+A valid pattern may match nothing. Invalid patterns, traversal failures and exceeded limits return `-4` and leave the previous configuration intact. Wait for `configure` to succeed before sending requests that depend on it.
 
 _Request_:
 

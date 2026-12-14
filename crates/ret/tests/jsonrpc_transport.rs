@@ -15,7 +15,11 @@ struct Client {
 
 impl Client {
     fn spawn() -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_ret"))
+        Self::spawn_command(Command::new(env!("CARGO_BIN_EXE_ret")))
+    }
+
+    fn spawn_command(mut command: Command) -> Self {
+        let mut process = command
             .arg("server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -94,11 +98,15 @@ impl Client {
     }
 
     fn assert_exits_after_eof(&mut self) {
+        self.assert_exit(true);
+    }
+
+    fn assert_exit(&mut self, success: bool) {
         drop(self.process.stdin.take());
         let started = Instant::now();
         loop {
             if let Some(status) = self.process.try_wait().unwrap() {
-                assert!(status.success());
+                assert_eq!(status.success(), success, "unexpected exit {status}");
                 return;
             }
             assert!(
@@ -145,6 +153,30 @@ fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+// Isolate the two server profiles so coverage from the test driver or another
+// client cannot make an unexecuted RPC path appear covered.
+#[test]
+fn configure_and_idle_sessions_exit_cleanly() {
+    let coverage = std::env::var_os("RET_SUBPROCESS_COVERAGE").map(std::path::PathBuf::from);
+    if let Some(dir) = &coverage {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("binary.txt"), env!("CARGO_BIN_EXE_ret")).unwrap();
+    }
+    for phase in ["idle", "configure"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ret"));
+        if let Some(dir) = &coverage {
+            command.env("LLVM_PROFILE_FILE", dir.join(format!("{phase}.profraw")));
+        }
+        let mut client = Client::spawn_command(command);
+        if phase == "configure" {
+            client.send(json!({"jsonrpc":"2.0","id":1,"method":"configure","params":{}}));
+            let reply = client.receive_response(&json!(1));
+            assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
+        }
+        client.assert_exits_after_eof();
+    }
+}
+
 #[test]
 fn string_and_large_ids_round_trip_with_additional_headers() {
     let mut client = Client::spawn();
@@ -164,7 +196,7 @@ fn string_and_large_ids_round_trip_with_additional_headers() {
 }
 
 #[test]
-fn eof_without_requests_and_eof_inside_a_frame_both_terminate() {
+fn clean_eof_succeeds_but_truncated_and_duplicate_frames_fail() {
     Client::spawn().assert_exits_after_eof();
     let mut client = Client::spawn();
     client
@@ -174,6 +206,31 @@ fn eof_without_requests_and_eof_inside_a_frame_both_terminate() {
         .unwrap()
         .write_all(b"Content-Length: 100\r\n\r\n{")
         .unwrap();
+    client.assert_exit(false);
+    let mut client = Client::spawn();
+    client
+        .process
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+        .unwrap();
+    client.assert_exit(false);
+}
+
+#[test]
+fn invalid_patterns_fail_without_breaking_the_connection() {
+    let mut client = Client::spawn();
+    for (method, params) in [
+        ("refresh", json!({"searchPaths":["/tmp/["]})),
+        ("configure", json!({"searchDirectories":["/tmp/["]})),
+        ("refresh", json!({"searchPaths":["{a,b}".repeat(11)]})),
+    ] {
+        client.send(json!({"jsonrpc":"2.0", "method":method, "id":3,"params":params}));
+        assert_eq!(client.receive_response(&json!(3))["error"]["code"], -4);
+    }
+    client.send(json!({"jsonrpc":"2.0", "method":"configure","id":4,"params":{}}));
+    assert!(client.receive_response(&json!(4)).get("error").is_none());
     client.assert_exits_after_eof();
 }
 
@@ -277,3 +334,7 @@ fn disconnect_terminates_an_active_runtime_probe() {
         "runtime remains alive: {state}"
     );
 }
+
+#[cfg(unix)]
+#[path = "session/performance.rs"]
+mod performance;

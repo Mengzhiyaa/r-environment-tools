@@ -25,6 +25,7 @@ struct CondaInfoJson {
 
 impl CondaInfo {
     pub fn from(executable: Option<PathBuf>) -> Option<CondaInfo> {
+        let default_command = executable.is_none();
         let executable = if cfg!(windows) {
             executable.clone().unwrap_or("conda".into())
         } else {
@@ -38,8 +39,7 @@ impl CondaInfo {
         match result {
             Ok(output) => {
                 if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                    match serde_json::from_str::<CondaInfoJson>(stdout.trim()) {
+                    match serde_json::from_slice::<CondaInfoJson>(&output.stdout) {
                         Ok(info) => Some(CondaInfo {
                             executable,
                             envs: info.envs.unwrap_or_default(),
@@ -57,19 +57,17 @@ impl CondaInfo {
                     }
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                    if executable.to_string_lossy() != "conda" {
-                        warn!(
-                            "Failed to get conda info using {:?} ({:?}) {}",
-                            executable,
-                            output.status.code().unwrap_or_default(),
-                            stderr
-                        );
-                    }
+                    warn!(
+                        "Failed to get conda info using {:?} ({:?}) {}",
+                        executable,
+                        output.status.code().unwrap_or_default(),
+                        stderr
+                    );
                     None
                 }
             }
             Err(err) => {
-                if executable.to_string_lossy() != "conda" {
+                if !default_command || err.kind() != std::io::ErrorKind::NotFound {
                     warn!(
                         "Failed to execute conda info using {:?}: {}",
                         executable, err

@@ -225,9 +225,16 @@ fn list_r_modules(modulecmd: &Path) -> Vec<String> {
     // Lmod and classic modulecmd output to stderr with -t flag.
     let output = probe_output(Command::new(modulecmd).args(["sh", "-t", "avail", "R"]));
 
-    let Ok(output) = output else {
-        trace!("Failed to execute modulecmd");
-        return vec![];
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            log::warn!("modulecmd exited with {}", output.status);
+            return vec![];
+        }
+        Err(error) => {
+            log::warn!("modulecmd probe failed: {error}");
+            return vec![];
+        }
     };
 
     // Both stdout and stderr may contain the listing depending on the tool.
@@ -279,19 +286,21 @@ pub fn resolve_r_from_module(modulecmd: &Path, module_name: &str) -> Option<Path
         build_module_startup_command(modulecmd, module_name)
     );
 
-    let output = probe_output(Command::new("sh").args(["-c", &script])).ok()?;
+    let output = probe_output(Command::new("sh").args(["-c", &script]))
+        .inspect_err(|error| log::warn!("Module {module_name} probe failed: {error}"))
+        .ok()?;
 
     if !output.status.success() {
         trace!("Failed to resolve R from module {}", module_name);
         return None;
     }
 
-    let r_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let r_path = std::str::from_utf8(&output.stdout).ok()?.trim();
     if r_path.is_empty() {
         return None;
     }
 
-    let path = PathBuf::from(&r_path);
+    let path = PathBuf::from(r_path);
     if path.exists() {
         Some(path)
     } else {

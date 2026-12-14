@@ -4,8 +4,7 @@
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    process::{Child, Command, Output, Stdio},
-    sync::{Arc, Mutex, Weak},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -15,47 +14,20 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-struct ProbeRegistry {
-    stopped: bool,
-    children: Vec<Weak<Mutex<ProbeChild>>>,
+mod supervisor;
+mod tree;
+use supervisor::Supervisor;
+use tree::ProcessTree;
+
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+static PROBES: Supervisor = Supervisor::new();
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Probe service is shutting down")
 }
 
-static PROBES: Mutex<ProbeRegistry> = Mutex::new(ProbeRegistry {
-    stopped: false,
-    children: Vec::new(),
-});
-
-/// Permanently stop probing in this process and reap active probes before the
-/// stdio server exits. Registering a child and stopping the registry are atomic.
-pub fn shutdown_probes() {
-    let children = {
-        let mut registry = PROBES.lock().expect("probe registry mutex poisoned");
-        registry.stopped = true;
-        std::mem::take(&mut registry.children)
-            .into_iter()
-            .filter_map(|child| child.upgrade())
-            .collect::<Vec<_>>()
-    };
-    for child in children {
-        child
-            .lock()
-            .expect("probe child mutex poisoned")
-            .terminate();
-    }
-}
-
-fn spawn_probe(command: &mut Command) -> io::Result<Arc<Mutex<ProbeChild>>> {
-    let mut registry = PROBES.lock().expect("probe registry mutex poisoned");
-    if registry.stopped {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Probe service is shutting down",
-        ));
-    }
-    let child = Arc::new(Mutex::new(ProbeChild(command.spawn()?)));
-    registry.children.retain(|child| child.strong_count() > 0);
-    registry.children.push(Arc::downgrade(&child));
-    Ok(child)
+pub fn shutdown_probes() -> io::Result<()> {
+    PROBES.shutdown(Duration::from_secs(3))
 }
 
 pub fn probe_output(command: &mut Command) -> io::Result<Output> {
@@ -72,42 +44,49 @@ pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Resu
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout.try_clone()?))
         .stderr(Stdio::from(stderr.try_clone()?));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let spawned = spawn_probe(command);
-    // Command retains its configured file handles; do not retain our temp files
-    // if the caller reuses the command after this probe.
+    let admission = PROBES.admit()?;
+    let mut tree = ProcessTree::prepare(command)?;
+    let spawned = command.spawn();
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    let process = spawned?;
-    loop {
-        if stdout.metadata()?.len() > MAX_OUTPUT_BYTES
-            || stderr.metadata()?.len() > MAX_OUTPUT_BYTES
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Probe output exceeds size limit",
-            ));
+    let mut child = spawned?;
+    let result = (|| {
+        tree.attach(&child)?;
+        loop {
+            if admission.is_cancelled() {
+                return Err(cancelled());
+            }
+            if stdout.metadata()?.len() > MAX_OUTPUT_BYTES
+                || stderr.metadata()?.len() > MAX_OUTPUT_BYTES
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Probe output exceeds size limit",
+                ));
+            }
+            if let Some(status) = tree.poll(&mut child)? {
+                return Ok(Output {
+                    status,
+                    stdout: read_output(&mut stdout)?,
+                    stderr: read_output(&mut stderr)?,
+                });
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "Probe timed out"));
+            }
+            thread::sleep(POLL_INTERVAL.min(remaining));
         }
-        let status = process
-            .lock()
-            .expect("probe child mutex poisoned")
-            .0
-            .try_wait()?;
-        if let Some(status) = status {
-            return Ok(Output {
-                status,
-                stdout: read_output(&mut stdout)?,
-                stderr: read_output(&mut stderr)?,
-            });
-        }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "Probe timed out"));
-        }
-        thread::sleep(POLL_INTERVAL.min(remaining));
+    })();
+    let cleanup = cleanup(child, &mut tree);
+    let shutting_down = admission.finish(&cleanup);
+    match (result, cleanup) {
+        (Err(primary), Err(error)) => Err(io::Error::new(
+            primary.kind(),
+            format!("{primary}. Cleanup failed with {error}"),
+        )),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(_), _) if shutting_down => Err(cancelled()),
+        (Ok(output), _) => Ok(output),
     }
 }
 
@@ -124,50 +103,69 @@ fn read_output(file: &mut File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct ProbeChild(Child);
-
-impl ProbeChild {
-    fn terminate(&mut self) {
-        if matches!(self.0.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            // The child leads the dedicated process group configured above.
-            // Kill the group so shell wrappers do not leave their R child behind.
-            unsafe {
-                libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
-            }
-        }
-        #[cfg(windows)]
-        {
-            // taskkill handles descendants of cmd.exe and other wrappers.
-            // Bound the cleanup command itself and fall back to killing the root.
-            if let Ok(mut killer) = crate::executable::new_silent_command("taskkill")
-                .args(["/PID", &self.0.id().to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let started = Instant::now();
-                while matches!(killer.try_wait(), Ok(None))
-                    && started.elapsed() < Duration::from_secs(1)
-                {
-                    thread::sleep(POLL_INTERVAL);
-                }
-                let _ = killer.kill();
-                let _ = killer.wait();
-            }
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+fn poll_child(child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    match child.try_wait() {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+        result => result,
     }
 }
 
-impl Drop for ProbeChild {
-    fn drop(&mut self) {
-        self.terminate();
+fn cleanup(child: Child, tree: &mut ProcessTree) -> io::Result<()> {
+    let started = Instant::now();
+    let termination = tree.terminate();
+    let reaping = terminate_and_reap(child, started);
+    let descendants = tree.finish(started);
+    // Always attempt reaping even when group/job termination failed.
+    termination.and(reaping).and(descendants)
+}
+
+fn terminate_and_reap(mut child: Child, started: Instant) -> io::Result<()> {
+    match poll_child(&mut child) {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(error) => {
+            if let Err(kill_error) = child.kill() {
+                log::error!("Failed to kill probe child after wait failure: {kill_error}");
+            }
+            reap_later(child);
+            return Err(error);
+        }
+    }
+    let kill_error = child.kill().err();
+    loop {
+        match poll_child(&mut child) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => {
+                reap_later(child);
+                return Err(error);
+            }
+        }
+        if started.elapsed() >= CLEANUP_TIMEOUT {
+            reap_later(child);
+            return Err(kill_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "direct child did not exit within cleanup allowance",
+                )
+            }));
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn reap_later(mut child: Child) {
+    let pid = child.id();
+    // Only exceptional OS cleanup failures use a waiter; it owns no output pipes.
+    if let Err(error) = thread::Builder::new()
+        .name("ret-child-reaper".into())
+        .spawn(move || {
+            if let Err(error) = child.wait() {
+                log::error!("Failed to reap probe child: {error}");
+            }
+        })
+    {
+        log::error!("Failed to start probe child reaper for PID {pid}; reaping cannot be guaranteed: {error}");
     }
 }
 
@@ -206,6 +204,10 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        assert_terminated(pid);
+    }
+
+    fn assert_terminated(pid: i32) {
         // kill -0 can see a terminated zombie; ps distinguishes it from a live child.
         let cleanup_started = Instant::now();
         loop {
@@ -234,11 +236,18 @@ mod tests {
         )
         .unwrap();
         let pid: i32 = String::from_utf8(output.stdout).unwrap().parse().unwrap();
-        // Clean up this deliberately detached test child.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
+        assert_terminated(pid);
         assert!(output.status.success());
+    }
+
+    #[test]
+    fn drains_both_streams_on_success() {
+        let output = probe_output(Command::new("sh").args([
+            "-c",
+            "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2",
+        ]))
+        .unwrap();
+        assert_eq!((output.stdout.len(), output.stderr.len()), (131072, 131072));
     }
 
     #[test]

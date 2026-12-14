@@ -114,7 +114,15 @@ fn get_installation_details(executable: &Path) -> Option<ResolvedRInstallation> 
     };
     let queried_home = if r_launcher.is_file() {
         run_probe(&r_launcher, &["RHOME"]).and_then(|stdout| {
-            let path = PathBuf::from(stdout.lines().last()?.trim());
+            let path = PathBuf::from(
+                std::str::from_utf8(
+                    stdout
+                        .rsplit(|c| *c == b'\n')
+                        .find(|line| !line.is_empty())?,
+                )
+                .ok()?
+                .trim(),
+            );
             (path.is_absolute() && metadata::has_r_layout(&path)).then_some(path)
         })
     } else {
@@ -153,14 +161,25 @@ fn get_installation_details(executable: &Path) -> Option<ResolvedRInstallation> 
     Some(resolved)
 }
 
-fn parse_installation_details(executable: &Path, stdout: &str) -> Option<ResolvedRInstallation> {
-    let Some((_, payload)) = stdout.split_once(R_INFO_SEPARATOR) else {
-        warn!(
-            "R probe for {:?} returned no installation metadata: {}",
-            executable, stdout
-        );
-        return None;
-    };
+// Startup messages can use the user's locale. Only decode the structured
+// payload, where lossy conversion would silently alter the interpreter path.
+fn after_marker<'a>(output: &'a [u8], marker: &str) -> Option<&'a [u8]> {
+    let index = output
+        .windows(marker.len())
+        .position(|part| part == marker.as_bytes())?;
+    Some(&output[index + marker.len()..])
+}
+
+fn parse_installation_details(executable: &Path, stdout: &[u8]) -> Option<ResolvedRInstallation> {
+    let payload = after_marker(stdout, R_INFO_SEPARATOR)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .or_else(|| {
+            warn!(
+                "R probe for {:?} returned missing or invalid metadata",
+                executable
+            );
+            None
+        })?;
     let lines = payload
         .lines()
         .map(str::trim)
@@ -169,7 +188,7 @@ fn parse_installation_details(executable: &Path, stdout: &str) -> Option<Resolve
     if lines.len() < 3 {
         warn!(
             "R probe for {:?} returned incomplete installation metadata: {}",
-            executable, stdout
+            executable, payload
         );
         return None;
     }
@@ -188,7 +207,7 @@ fn parse_installation_details(executable: &Path, stdout: &str) -> Option<Resolve
     ))
 }
 
-fn run_probe(executable: &Path, args: &[&str]) -> Option<String> {
+fn run_probe(executable: &Path, args: &[&str]) -> Option<Vec<u8>> {
     trace!("Probing R {:?} with {:?}", executable, args);
     let mut command = new_silent_command(executable);
     command.args(args);
@@ -201,7 +220,7 @@ fn run_probe(executable: &Path, args: &[&str]) -> Option<String> {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            Some(output.stdout)
         }
         Ok(output) => {
             warn!(
@@ -272,10 +291,12 @@ pub fn resolve_with_startup(
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let (_, payload) = stdout.split_once("ret-r-launcher\n")?;
-    let (executable, info) = payload.split_once('\n')?;
-    parse_installation_details(Path::new(executable.trim_end_matches('\r')), info)
+    let payload = after_marker(&output.stdout, "ret-r-launcher\n")?;
+    let split = payload.iter().position(|byte| *byte == b'\n')?;
+    let executable = std::str::from_utf8(&payload[..split])
+        .ok()?
+        .trim_end_matches('\r');
+    parse_installation_details(Path::new(executable), &payload[split + 1..])
 }
 
 #[cfg(not(unix))]
@@ -303,9 +324,22 @@ mod path_tests {
             "ret-r-installation-info\n4.1.3\n{}\ni386\n",
             temp.path().display()
         );
-        let resolved = parse_installation_details(&x86, &output).unwrap();
+        let resolved = parse_installation_details(&x86, output.as_bytes()).unwrap();
         assert_eq!(resolved.executable, norm_case(&x86));
         assert_eq!(resolved.arch, Architecture::X86);
         assert!(!resolved.known_executables.unwrap().contains(&x64));
+    }
+
+    #[test]
+    fn tolerates_non_utf8_banner_but_rejects_damaged_home() {
+        let path = Path::new("/tmp/ret-fixture/bin/R");
+        let valid =
+            b"\xff\nret-r-installation-info\n4.4.1\n/tmp/ret-fixture\nx86_64-pc-linux-gnu\n";
+        assert_eq!(
+            parse_installation_details(path, valid).unwrap().version,
+            "4.4.1"
+        );
+        let broken = b"ret-r-installation-info\n4.4.1\n/tmp/\xff\nx86_64-pc-linux-gnu\n";
+        assert!(parse_installation_details(path, broken).is_none());
     }
 }

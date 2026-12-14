@@ -121,7 +121,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        Commands::Server => start_jsonrpc_server(),
+        Commands::Server => {
+            if let Err(error) = start_jsonrpc_server() {
+                eprintln!("RET server failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     ExitCode::SUCCESS
 }
