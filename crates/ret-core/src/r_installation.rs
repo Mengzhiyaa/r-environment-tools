@@ -55,7 +55,11 @@ pub enum DiscoverySource {
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 #[ts(
     tag = "type",
     rename_all = "camelCase",
@@ -595,6 +599,25 @@ fn infer_orthogonal(home: Option<&PathBuf>) -> Option<bool> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn locator_metadata_round_trips_the_documented_wire_format() {
+        use serde_json::json;
+
+        for wire in [
+            json!({"type": "conda", "environmentPath": "env"}),
+            json!({
+                "type": "pixi",
+                "environmentPath": "env",
+                "manifestPath": "pixi.toml",
+                "environmentName": "default"
+            }),
+            json!({"type": "module", "moduleName": "R/4.4", "startupCommand": "module load R/4.4"}),
+        ] {
+            let metadata: LocatorMetadata = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(metadata).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn builder_derives_script_path_from_r_binary() {

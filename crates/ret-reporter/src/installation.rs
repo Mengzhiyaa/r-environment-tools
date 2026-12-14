@@ -2,7 +2,10 @@ use log::error;
 use ret_core::r_installation::{
     LocatorMetadata, RInstallation, RInstallationBuilder, RVersionsOverlay,
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InstallationKey {
@@ -12,6 +15,23 @@ pub struct InstallationKey {
     architecture: Option<String>,
     startup: Option<String>,
     environment: Vec<(String, String)>,
+}
+
+fn launcher_identity(path: &Path, metadata: Option<&LocatorMetadata>) -> PathBuf {
+    // Both launchers belong to the same Pixi prefix. Resolving the final symlink
+    // can instead collapse separate environments that share an R installation.
+    if let Some(LocatorMetadata::Pixi {
+        environment_path, ..
+    }) = metadata
+    {
+        let candidates = ret_r_utils::executable::executable_candidates(environment_path);
+        if candidates.iter().any(|candidate| candidate == path) {
+            return std::fs::canonicalize(environment_path)
+                .unwrap_or_else(|_| environment_path.clone())
+                .join("bin/R");
+        }
+    }
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub fn get_installation_key(installation: &RInstallation) -> Option<InstallationKey> {
@@ -24,7 +44,7 @@ pub fn get_installation_key(installation: &RInstallation) -> Option<Installation
     let launcher = installation
         .executable
         .as_ref()
-        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
+        .map(|path| launcher_identity(path, installation.locator_metadata.as_ref()));
     let launch_directory = launcher
         .as_ref()
         .and_then(|path| path.parent())
@@ -420,6 +440,36 @@ mod tests {
                 super::get_installation_key(&variant)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pixi_merges_standard_launchers_but_preserves_distinct_environments() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared");
+        std::fs::create_dir_all(shared.join("bin")).unwrap();
+        std::fs::create_dir_all(shared.join("lib/R/bin")).unwrap();
+        std::fs::write(shared.join("bin/R"), "R").unwrap();
+        std::fs::write(shared.join("lib/R/bin/R"), "R").unwrap();
+        let make = |env: &str, launcher: &str| {
+            let prefix = temp.path().join(env);
+            let executable = prefix.join(launcher);
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(shared.join(launcher), &executable).unwrap();
+            let installation = RInstallationBuilder::new(Some(RInstallationKind::Pixi))
+                .home(Some(shared.join("lib/R")))
+                .executable(Some(executable))
+                .locator_metadata(Some(LocatorMetadata::Pixi {
+                    environment_path: prefix,
+                    manifest_path: None,
+                    environment_name: Some(env.into()),
+                }))
+                .build();
+            super::get_installation_key(&installation).unwrap()
+        };
+        let first = make("default", "bin/R");
+        assert_eq!(first, make("default", "lib/R/bin/R"));
+        assert_ne!(first, make("analysis", "bin/R"));
     }
 
     #[cfg(unix)]
