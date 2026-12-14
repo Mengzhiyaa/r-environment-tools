@@ -41,14 +41,14 @@ jobs:
             dir="artifacts/ret-release-${label}-archive"
             chmod +x "${dir}/ret"
             tar -czf "release/ret-${VERSION}-${label}.tar.gz" \
-              -C "$dir" ret
+              -C "$dir" ret -C "$GITHUB_WORKSPACE" ThirdPartyNotices.txt
           done
 
           # Windows targets → tar.gz
           for label in windows-x64 windows-arm64; do
             dir="artifacts/ret-release-${label}-archive"
             tar -czf "release/ret-${VERSION}-${label}.tar.gz" \
-              -C "$dir" ret.exe
+              -C "$dir" ret.exe -C "$GITHUB_WORKSPACE" ThirdPartyNotices.txt
           done
 
       - name: Generate Checksums
